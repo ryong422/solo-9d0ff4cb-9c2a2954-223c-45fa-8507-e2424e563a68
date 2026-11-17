@@ -57,6 +57,29 @@ CREATE TABLE IF NOT EXISTS events (
     detail         TEXT,
     created_at     TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS inference_requests (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id        TEXT NOT NULL UNIQUE,
+    deployment_id     TEXT NOT NULL REFERENCES deployments(id),
+    deployment_epoch  INTEGER NOT NULL,
+    replica_id        TEXT NOT NULL,
+    node_id           TEXT NOT NULL,
+    input_text        TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    executed          INTEGER,              -- NULL=未知, 0=确认未执行, 1=已执行
+    result            TEXT,                 -- 节点返回结果 JSON
+    node_round        INTEGER,              -- 节点回执中记录的部署轮次
+    last_error        TEXT,
+    send_started      INTEGER NOT NULL DEFAULT 0,
+    send_count        INTEGER NOT NULL DEFAULT 0,
+    unknown_since     TEXT,                 -- 节点可达且明确无记录的首个时刻
+    unverified_at     TEXT,                 -- 进入待核的时刻（用于延迟回取）
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    completed_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_infer_dep ON inference_requests(deployment_id);
+CREATE INDEX IF NOT EXISTS idx_infer_status ON inference_requests(status);
 """
 
 

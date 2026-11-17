@@ -1,109 +1,18 @@
-"""端到端自测：基于 ASGI transport 同时跑调度器与两台节点模拟器。
+"""端到端自测：部署调度与故障对账。
 
 运行：
-  PYTHONPATH=/tmp/pylibs PLATFORM_DB=/tmp/platform-test/test.db \
-  python3 -m pytest tests/ -v
+  PYTHONPATH=/tmp/pylibs python3 -m pytest tests/ -v
+
+ASGI 传输同时拉起调度器与两台独立节点，公共夹具见 conftest.py。
 """
 from __future__ import annotations
 
 import asyncio
-import os
-import sys
-import uuid
 
-import httpx
 import pytest
 
-# 必须在导入 app 之前配置环境
-TEST_DIR = f"/tmp/platform-test-{uuid.uuid4().hex[:8]}"
-os.environ["PLATFORM_DB"] = os.path.join(TEST_DIR, "test.db")
-os.environ["PLATFORM_NODES"] = (
-    "node-a|模拟节点A|http://testnode-a:9001|8192,"
-    "node-b|模拟节点B|http://testnode-b:9002|8192"
-)
-os.environ["NODE_CALL_TIMEOUT"] = "1.0"
-os.environ["LOAD_TIMEOUT"] = "4"
-os.environ["POLL_INTERVAL"] = "0.2"
-os.environ["HEALTH_INTERVAL"] = "3600"  # 测试中手动驱动健康监测
-
-from app.main import app as platform_app          # noqa: E402
-from app import config, service                    # noqa: E402
-from node import simulator                         # noqa: E402
-
-
-class RoutingTransport(httpx.AsyncBaseTransport):
-    """按 host 把请求路由到对应 ASGI 应用，无需真实端口。"""
-
-    def __init__(self, sim_a, sim_b):
-        self._a = httpx.ASGITransport(app=sim_a)
-        self._b = httpx.ASGITransport(app=sim_b)
-        self._p = httpx.ASGITransport(app=platform_app)
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        if host == "testnode-a":
-            return await self._a.handle_async_request(request)
-        if host == "testnode-b":
-            return await self._b.handle_async_request(request)
-        return await self._p.handle_async_request(request)
-
-
-@pytest.fixture
-async def client():
-    # 每台模拟器独立实例、独立内存态；每用例全新 SQLite 库
-    os.makedirs(TEST_DIR, exist_ok=True)
-    if os.path.exists(os.environ["PLATFORM_DB"]):
-        os.remove(os.environ["PLATFORM_DB"])
-    from app import db as db_mod
-    db_mod._conn = None
-    # ASGI 测试传输下用 0 表示直接抛连接异常；真实 uvicorn 下用长挂起复现超时
-    sim_a = simulator.create_app("node-a", "模拟节点A", 8192, 0.3, 0.15,
-                                 unreachable_sleep=0)
-    sim_b = simulator.create_app("node-b", "模拟节点B", 8192, 0.3, 0.15,
-                                 unreachable_sleep=0)
-    transport = RoutingTransport(sim_a, sim_b)
-    async with httpx.AsyncClient(base_url="http://platform", transport=transport,
-                                 timeout=10) as c:
-        # 手动初始化（不走 lifespan），并替换服务里的全局 httpx client
-        service.init_db()
-        await service.node_client.close()
-        service.node_client._client = httpx.AsyncClient(
-            base_url="http://platform", transport=transport, timeout=1.0
-        )
-        # 启动与生产相同的后台轮询（含健康监测，驱动失联检测与恢复自动对账）
-        async def poll_loop():
-            while True:
-                await service.poll_loading()
-                await service.poll_releasing()
-                await asyncio.sleep(0.2)
-
-        async def health_loop():
-            while True:
-                await service.health_monitor_once()
-                await asyncio.sleep(0.5)
-
-        poller = asyncio.create_task(poll_loop())
-        health = asyncio.create_task(health_loop())
-        yield c
-        poller.cancel()
-        health.cancel()
-    await service.node_client.close()
-
-
-async def wait_for(client, dep_id, statuses, timeout=12.0):
-    deadline = asyncio.get_event_loop().time() + timeout
-    last = None
-    while asyncio.get_event_loop().time() < deadline:
-        d = await client.get(f"/api/deployments/{dep_id}")
-        last = d.json()
-        if last["status"] in statuses:
-            return last
-        await asyncio.sleep(0.25)
-    raise AssertionError(f"部署 {dep_id} 未进入 {statuses}，最后状态={last['status']} / {last['reason']}")
-
-
-def node_free(book, nid):
-    return next(n["free_mb"] for n in book if n["node_id"] == nid)
+from conftest import node_free, wait_for
+from app import models, service
 
 
 @pytest.mark.asyncio
@@ -237,7 +146,7 @@ async def test_05_late_ack_must_not_revive_old_replica(client):
 
     # 2) 节点恢复，但它在“失联期间”其实把副本加载好了（模拟迟到回执落地）。
     #    先写入迟到状态再恢复，避免健康循环的自动对账抢先判定为无残留。
-    sim_state = client._transport._a.app.state  # type: ignore[attr-defined]
+    sim_state = client.transport.sim_a.state
     sim_state.replicas[rid] = {
         "model": "late", "mem_mb": 512, "epoch": 1, "status": "loaded",
     }
@@ -250,7 +159,6 @@ async def test_05_late_ack_must_not_revive_old_replica(client):
 
     # 3) 再次失联并人工撤销旧加载，恢复后对账确认释放
     await client.post("/api/nodes/node-a/control", json={"mode": "unreachable"})
-    from app import models
     import app.db as db_mod
     with db_mod.tx() as conn:
         service._set_replica(conn, rid, models.REP_UNVERIFIED, error="演练：失联待核")
@@ -315,7 +223,6 @@ async def test_07_recovery_revokes_stale_load_then_confirms_release(client):
 
     await client.post("/api/nodes/node-b/control", json={"mode": "unreachable"})
     # 直接通过服务层把 B 副本置为待核并请求释放（模拟失联期间人工处置）
-    from app import models
     import app.db as db_mod
     with db_mod.tx() as conn:
         service._set_replica(conn, rid, models.REP_UNVERIFIED, error="演练：失联待核")

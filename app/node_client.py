@@ -124,3 +124,56 @@ async def query_replica(base_url: str, replica_id: str, epoch: int) -> CallResul
     except (httpx.HTTPError, OSError) as exc:
         return CallResult(False, connect_error=True,
                           error=f"连接失败（节点失联，继续待核）: {exc.__class__.__name__}")
+
+
+async def query_inference(base_url: str, request_id: str) -> CallResult:
+    """按 request_id 向节点回取推理受理/执行记录（幂等查询，可反复调用）。"""
+    try:
+        c = await client()
+        r = await c.get(f"{base_url}/inferences/{request_id}")
+        if r.status_code == 200:
+            return CallResult(True, 200, r.json())
+        if r.status_code == 404:
+            return CallResult(True, 404, {"status": "unknown", "executed": False})
+        return CallResult(False, r.status_code, error=f"推理查询被拒(HTTP {r.status_code})")
+    except httpx.TimeoutException:
+        return CallResult(False, timed_out=True, error="推理查询超时（节点失联，待核）")
+    except (httpx.HTTPError, OSError) as exc:
+        return CallResult(False, connect_error=True,
+                          error=f"推理查询连接失败（节点失联，待核）: {exc.__class__.__name__}")
+
+
+async def infer(base_url: str, model_name: str, replica_id: str, epoch: int,
+                request_id: str, input_text: str) -> CallResult:
+    """向节点下发推理。节点先落 request_id 记录再执行，重发同编号同文本是安全的。"""
+    try:
+        c = await client()
+        r = await c.post(
+            f"{base_url}/models/{model_name}/infer",
+            params={"replica": replica_id, "epoch": epoch, "request_id": request_id},
+            json={"input_text": input_text},
+        )
+        if r.status_code in (200, 202):
+            return CallResult(True, r.status_code, r.json())
+        detail = ""
+        try:
+            detail = r.json().get("detail", "")
+        except Exception:
+            detail = r.text[:200]
+        return CallResult(False, r.status_code, data=_safe_json(r),
+                          error=f"推理被节点拒绝(HTTP {r.status_code}): {detail}")
+    except httpx.TimeoutException:
+        # 节点可能已落记录并执行，只是回执没回来 -> 必须待核，不得直接重发
+        return CallResult(False, timed_out=True,
+                          error="推理回执超时，节点是否受理未知（待核）")
+    except (httpx.HTTPError, OSError) as exc:
+        return CallResult(False, connect_error=True,
+                          error=f"推理连接失败（节点失联，是否受理未知，待核）: {exc.__class__.__name__}")
+
+
+def _safe_json(r: "httpx.Response") -> Any:
+    try:
+        return r.json()
+    except Exception:
+        return None
+

@@ -6,6 +6,8 @@
 - 故障模式：normal / slow（高延迟）/ fail（HTTP 503 故障）/ unreachable（超时失联）
 - load_fail：加载请求直接返回 500
 - 每条副本记录带 epoch，旧 epoch 的迟到回调不会覆盖新状态（防复活）
+- 推理请求按 request_id 幂等：先落受理记录再执行，同编号同文本只执行一次，
+  同编号不同文本返回 409；受理记录与副本生命周期解耦，卸载/重置后仍可回取结果。
 """
 from __future__ import annotations
 
@@ -25,6 +27,12 @@ class ControlBody(BaseModel):
     unload_delay: float | None = Field(None, ge=0, le=60)
     ack_delay: float | None = Field(None, ge=0, le=60)
     load_fail: bool | None = None
+    infer_delay: float | None = Field(None, ge=0, le=60)
+    infer_fail: bool | None = None
+
+
+class InferBody(BaseModel):
+    input_text: str = Field(min_length=1, max_length=2000)
 
 
 def create_app(
@@ -34,17 +42,22 @@ def create_app(
     default_load_delay: float = 0.4,
     default_unload_delay: float = 0.2,
     unreachable_sleep: float = 3600.0,
+    default_infer_delay: float = 0.5,
 ) -> FastAPI:
     app = FastAPI(title=f"节点模拟器 {node_id}")
 
     # rid -> {model, mem_mb, epoch, status: loading|loaded|unloaded|failed}
     replicas: Dict[str, Dict[str, Any]] = {}
+    # request_id -> 受理/执行记录（与副本记录分开，副本撤销后仍可回取已完成结果）
+    inferences: Dict[str, Dict[str, Any]] = {}
     control: Dict[str, Any] = {
         "mode": "normal",
         "load_delay": default_load_delay,
         "unload_delay": default_unload_delay,
         "ack_delay": 0.0,
         "load_fail": False,
+        "infer_delay": default_infer_delay,
+        "infer_fail": False,
     }
     tasks: set[asyncio.Task] = set()
 
@@ -169,7 +182,116 @@ def create_app(
 
     @app.get("/state")
     async def full_state():
-        return {"node_id": node_id, "control": control, "replicas": replicas}
+        return {"node_id": node_id, "control": control, "replicas": replicas,
+                "inferences": inferences}
+
+    async def finish_infer(request_id: str) -> None:
+        await asyncio.sleep(control["infer_delay"])
+        rec = inferences.get(request_id)
+        if rec and rec["status"] == "running":
+            if control["infer_fail"]:
+                rec["status"] = "failed"
+                rec["error"] = "节点模拟推理失败"
+            else:
+                text = rec["input_text"]
+                rec["status"] = "succeeded"
+                rec["result"] = {
+                    "output": f"[{name}] 模拟推理结果：收到 {len(text)} 字，"
+                              f"回显「{text[:80]}」",
+                    "tokens": max(1, len(text)),
+                }
+            rec["completed_at"] = time.time()
+
+    @app.post("/models/{model_name}/infer")
+    async def infer(model_name: str, body: InferBody, request: Request):
+        """幂等推理入口。
+
+        - 同 request_id + 同文本：无论已完成/执行中，都返回既有受理记录，不再执行；
+        - 同 request_id + 不同文本：409 冲突；
+        - 受理即持久记录（node_id/replica_id/deployment_epoch 绑定），
+          节点随后异步执行；调度器可凭 request_id 回取结果。
+        注意这里不校验副本是否仍加载：副本撤销/部署重试后，已完成结果仍归属
+        原请求，但新轮请求必须使用新副本，不会命中旧记录。
+        """
+        rid = request.query_params.get("replica") or ""
+        request_id = request.query_params.get("request_id") or ""
+        if not request_id:
+            return JSONResponse({"detail": "缺少 request_id"}, status_code=400)
+        try:
+            dep_epoch = int(request.query_params.get("epoch", "0"))
+        except ValueError:
+            return JSONResponse({"detail": "epoch 非法"}, status_code=400)
+
+        rec = inferences.get(request_id)
+        if rec:
+            if rec["input_text"] != body.input_text:
+                return JSONResponse(
+                    {"detail": "request_id 冲突：同编号已受理不同文本",
+                     "request_id": request_id, "status": rec["status"]},
+                    status_code=409,
+                )
+            rec["query_count"] = rec.get("query_count", 0) + 1
+            return JSONResponse(
+                {"request_id": request_id, "status": rec["status"],
+                 "executed": True, "duplicate": True, **public_infer(rec)},
+                status_code=200,
+            )
+
+        # 新请求必须落在仍处于 loaded 的指定副本上（平台已固定轮次与副本）；
+        # 副本已撤销/未加载则拒绝，避免旧副本上的请求被当作本轮成功。
+        repl = replicas.get(rid)
+        if not repl or repl["epoch"] != dep_epoch or repl["status"] != "loaded":
+            return JSONResponse(
+                {"detail": "目标副本未处于已加载状态，拒绝执行",
+                 "replica": rid, "deployment_epoch": dep_epoch},
+                status_code=409,
+            )
+
+        rec = {
+            "request_id": request_id,
+            "model": model_name,
+            "replica": rid,
+            "deployment_epoch": dep_epoch,
+            "input_text": body.input_text,
+            "status": "running",
+            "executed": True,
+            "result": None,
+            "error": None,
+            "accepted_at": time.time(),
+            "completed_at": None,
+        }
+        inferences[request_id] = rec
+        schedule(control["infer_delay"], finish_infer(request_id))
+        # 回执延迟：记录已落地后才延迟返回，用于模拟“节点已受理但回执超时丢失”
+        if control["ack_delay"]:
+            await asyncio.sleep(control["ack_delay"])
+        return JSONResponse(
+            {"request_id": request_id, "status": "running", "executed": True,
+             "duplicate": False},
+            status_code=202,
+        )
+
+    def public_infer(rec: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "status": rec["status"],
+            "result": rec["result"],
+            "error": rec["error"],
+            "model": rec["model"],
+            "replica": rec["replica"],
+            "deployment_epoch": rec["deployment_epoch"],
+            "accepted_at": rec["accepted_at"],
+            "completed_at": rec["completed_at"],
+        }
+
+    @app.get("/inferences/{request_id}")
+    async def query_inference(request_id: str):
+        rec = inferences.get(request_id)
+        if not rec:
+            return JSONResponse(
+                {"request_id": request_id, "status": "unknown", "executed": False},
+                status_code=404,
+            )
+        return {"request_id": request_id, **public_infer(rec)}
 
     @app.post("/control")
     async def set_control(body: ControlBody):
@@ -180,17 +302,21 @@ def create_app(
     @app.post("/reset")
     async def reset():
         replicas.clear()
+        inferences.clear()
         control.update(
             mode="normal",
             load_delay=default_load_delay,
             unload_delay=default_unload_delay,
             ack_delay=0.0,
             load_fail=False,
+            infer_delay=default_infer_delay,
+            infer_fail=False,
         )
         return {"node_id": node_id, "reset": True}
 
     # 暴露内部句柄，供测试直接检查/重置
     app.state.replicas = replicas
+    app.state.inferences = inferences
     app.state.control = control
     return app
 
@@ -203,4 +329,5 @@ app = create_app(
     default_load_delay=float(os.environ.get("DEFAULT_LOAD_DELAY", "0.4")),
     default_unload_delay=float(os.environ.get("DEFAULT_UNLOAD_DELAY", "0.2")),
     unreachable_sleep=float(os.environ.get("UNREACHABLE_SLEEP", "3600")),
+    default_infer_delay=float(os.environ.get("DEFAULT_INFER_DELAY", "0.8")),
 )

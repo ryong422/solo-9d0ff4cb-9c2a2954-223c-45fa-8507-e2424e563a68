@@ -51,3 +51,30 @@ DEP_BADGE = {
     DEP_FAILED: "danger",
     DEP_UNVERIFIED: "warning",
 }
+
+# 推理请求状态
+REQ_SENDING = "SENDING"          # 已受理，正在向节点下发
+REQ_ACCEPTED = "ACCEPTED"        # 节点已受理并正在执行
+REQ_SUCCEEDED = "SUCCEEDED"      # 节点返回执行结果
+REQ_FAILED = "FAILED"            # 明确失败，或确认节点从未受理
+REQ_UNVERIFIED = "UNVERIFIED"    # 回执超时/节点失联，是否执行待核
+
+REQ_STATUS_CN = {
+    REQ_SENDING: "下发中",
+    REQ_ACCEPTED: "执行中",
+    REQ_SUCCEEDED: "已完成",
+    REQ_FAILED: "失败",
+    REQ_UNVERIFIED: "待核",
+}
+
+REQ_BADGE = {
+    REQ_SENDING: "info",
+    REQ_ACCEPTED: "info",
+    REQ_SUCCEEDED: "success",
+    REQ_FAILED: "danger",
+    REQ_UNVERIFIED: "warning",
+}
+
+# executed 字段：None=未知，True=节点已受理/执行，False=节点确认未执行
+EXECUTED_CN = {None: "待核", True: "已执行", False: "未执行"}
+

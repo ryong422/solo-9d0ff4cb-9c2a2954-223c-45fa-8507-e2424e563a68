@@ -8,6 +8,8 @@ services:
       PLATFORM_NODES: "node-a|模拟节点A|http://node-a:9001|8192,node-b|模拟节点B|http://node-b:9002|8192"
       NODE_CALL_TIMEOUT: "1.5"
       LOAD_TIMEOUT: "30"
+      INFER_ACK_TIMEOUT: "5"
+      INFER_RETRY_WINDOW: "20"
       POLL_INTERVAL: "1"
       HEALTH_INTERVAL: "10"
     ports:
@@ -30,6 +32,7 @@ services:
       CAPACITY_MB: "8192"
       DEFAULT_LOAD_DELAY: "0.4"
       DEFAULT_UNLOAD_DELAY: "0.2"
+      DEFAULT_INFER_DELAY: "0.8"
     ports:
       - "9001:9001"
     networks:
@@ -44,6 +47,7 @@ services:
       NODE_NAME: "模拟节点B"
       CAPACITY_MB: "8192"
       DEFAULT_UNLOAD_DELAY: "0.2"
+      DEFAULT_INFER_DELAY: "0.8"
     ports:
       - "9002:9002"
     networks:

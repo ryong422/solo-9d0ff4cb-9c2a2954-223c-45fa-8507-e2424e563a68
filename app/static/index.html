@@ -73,12 +73,24 @@
           <div style="margin-top:12px"><button type="submit">提交部署</button></div>
         </form>
       </div>
+      <div class="card">
+        <h2>提交模拟推理请求</h2>
+        <form id="infer-form">
+          <label>目标部署</label>
+          <select name="deployment_id" id="infer-dep"></select>
+          <label>请求编号</label>
+          <input name="request_id" placeholder="例如 req-20261117-001" required maxlength="64">
+          <label>输入文本</label>
+          <input name="input_text" placeholder="例如 请用一句话解释显存账本" required maxlength="2000">
+          <div class="muted" style="margin-top:8px">
+            受理时固定部署轮次与副本；同编号同文本重复提交只执行一次，文本不同报冲突。
+            回执超时/节点失联显示“待核”，恢复后向原节点回取，不自动重发。
+          </div>
+          <div style="margin-top:10px"><button type="submit">发送推理</button></div>
+        </form>
+      </div>
     </div>
     <div>
-      <div class="card">
-        <h2>最近事件 <button class="ghost" style="float:right;padding:3px 10px" onclick="refresh()">立即刷新</button></h2>
-        <div class="events" id="events"></div>
-      </div>
       <div class="card">
         <h2>故障注入（节点模拟）</h2>
         <div id="fault-panel"></div>
@@ -91,6 +103,21 @@
       <thead><tr><th>部署/模型</th><th>规格</th><th>状态</th><th>副本分配</th><th>操作</th></tr></thead>
       <tbody id="deployments"></tbody>
     </table>
+  </div>
+  <div class="card">
+    <h2>模拟推理请求 <button class="ghost" style="float:right;padding:3px 10px" onclick="refresh()">立即刷新</button></h2>
+    <div class="muted" style="margin-bottom:8px">
+      状态“待核”表示回执超时或节点失联、请求仍可能在途：不会重发，恢复后按请求编号向原节点回取结果。
+      “轮次”列显示受理时固定的部署轮次；若部署已重试，旧轮结果只归属原请求，不代表新轮成功。
+    </div>
+    <table>
+      <thead><tr><th>请求 / 输入</th><th>目标</th><th>状态</th><th>结果</th><th>操作</th></tr></thead>
+      <tbody id="requests"></tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h2>运行事件</h2>
+    <div class="events" id="events" style="max-height:220px"></div>
   </div>
 </main>
 <div id="toast"></div>
@@ -115,10 +142,12 @@ function badge(cn, kind){ return `<span class="badge ${BADGE[kind]||'badge-secon
 
 async function refresh(){
   try{
-    const [nodes, deps, events] = await Promise.all([
-      api('/api/nodes'), api('/api/deployments'), api('/api/events?limit=20')
+    const [nodes, deps, events, reqs] = await Promise.all([
+      api('/api/nodes'), api('/api/deployments'), api('/api/events?limit=30'),
+      api('/api/inference-requests?limit=60')
     ]);
-    renderNodes(nodes); renderFaults(nodes); renderDeps(deps); renderEvents(events);
+    renderNodes(nodes); renderFaults(nodes); renderDeps(deps);
+    renderEvents(events); renderRequests(reqs); renderDepOptions(deps);
     document.getElementById('clock').textContent = '更新于 ' + new Date().toLocaleTimeString();
   }catch(e){ toast('刷新失败: '+e.message, true); }
 }
@@ -197,6 +226,58 @@ function renderEvents(events){
       ${e.node_id?esc(e.node_id)+' ':''}${esc(e.detail||'')}</div>`).join('');
 }
 
+function renderDepOptions(deps){
+  const sel = document.getElementById('infer-dep');
+  const prev = sel.value;
+  const avail = deps.filter(d=>d.status==='AVAILABLE');
+  sel.innerHTML = avail.map(d=>
+    `<option value="${esc(d.id)}">${esc(d.model_name)} · ${esc(d.id)} · epoch ${d.epoch}</option>`
+  ).join('') || '<option value="">（暂无可用部署，请先完成部署）</option>';
+  if (prev && avail.some(d=>d.id===prev)) sel.value = prev;
+}
+
+let lastRequests = [];
+function renderRequests(reqs){
+  lastRequests = reqs;
+  document.getElementById('requests').innerHTML = reqs.map(r=>{
+    const result = r.result
+      ? (r.result.output ? esc(r.result.output)
+         : `<code>${esc(JSON.stringify(r.result))}</code>`)
+      : (r.last_error ? esc(r.last_error) : '<span class="muted">—</span>');
+    const roundNote = r.round_is_current === false
+      ? `<div class="reason">旧轮请求：部署已到 epoch ${r.current_deployment_epoch}，`
+        + `本条结果只归属原请求，不算新轮推理成功</div>`
+      : '';
+    const execBadge = badge(r.executed_cn,
+      r.executed===true?'success':(r.executed===false?'danger':'warning'));
+    const fetchable = ['UNVERIFIED','ACCEPTED','SENDING'].includes(r.status);
+    return `<tr>
+      <td><b>${esc(r.request_id)}</b><br>
+          <span class="muted">${esc(r.input_text)}</span><br>
+          <span class="muted">${esc(r.created_at)}</span></td>
+      <td>${esc(r.model_name||'')}<br>
+          <span class="muted">部署 ${esc(r.deployment_id)}<br>
+          轮次 e${r.deployment_epoch}（钉住）· 副本 ${esc(r.replica_id)}<br>
+          ${esc(r.node_name)}</span>${roundNote}</td>
+      <td>${badge(r.status_cn, r.badge)}<div style="margin-top:4px">${execBadge}</div>
+          <div class="muted">发送 ${r.send_count} 次</div>
+          ${r.last_error?`<div class="reason">${esc(r.last_error)}</div>`:''}</td>
+      <td>${result}${r.completed_at?`<div class="muted">完成 ${esc(r.completed_at)}</div>`:''}</td>
+      <td style="white-space:nowrap">
+        <button class="ghost" ${fetchable?'':'disabled'} onclick="fetchReq('${esc(r.request_id)}')">回取结果</button>
+        ${r.duplicate ? '<div class="muted">重复提交</div>' : ''}
+      </td></tr>`;
+  }).join('') || '<tr><td colspan="5" class="muted">暂无推理请求</td></tr>';
+}
+
+async function fetchReq(requestId){
+  try{
+    const r = await api(`/api/inference-requests/${encodeURIComponent(requestId)}/fetch`,
+                        {method:'POST'});
+    toast(`${requestId}: ${r.status_cn} / ${r.executed_cn}`); refresh();
+  }catch(e){ toast(e.message,true); }
+}
+
 document.getElementById('deploy-form').addEventListener('submit', async (ev)=>{
   ev.preventDefault();
   const fd = new FormData(ev.target);
@@ -205,6 +286,21 @@ document.getElementById('deploy-form').addEventListener('submit', async (ev)=>{
     replica_count: Number(fd.get('replica_count')) };
   try{ const d = await api('/api/deployments',{method:'POST',body:JSON.stringify(body)});
     toast('部署已受理: '+d.id); ev.target.reset(); refresh();
+  }catch(e){ toast(e.message, true); }
+});
+
+document.getElementById('infer-form').addEventListener('submit', async (ev)=>{
+  ev.preventDefault();
+  const fd = new FormData(ev.target);
+  const depId = fd.get('deployment_id');
+  if(!depId){ toast('请先完成一个可用部署', true); return; }
+  const body = { request_id: String(fd.get('request_id')).trim(),
+                 input_text: String(fd.get('input_text')).trim() };
+  try{
+    const r = await api(`/api/deployments/${encodeURIComponent(depId)}/inference`,
+                        {method:'POST', body:JSON.stringify(body)});
+    toast(`${r.request_id}: 已受理，状态 ${r.status_cn}`);
+    refresh();
   }catch(e){ toast(e.message, true); }
 });
 refresh();

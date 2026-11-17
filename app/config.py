@@ -39,6 +39,12 @@ LOAD_TIMEOUT = float(os.environ.get("LOAD_TIMEOUT", "30"))
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "1.0"))
 # 节点健康探测间隔
 HEALTH_INTERVAL = float(os.environ.get("HEALTH_INTERVAL", "10.0"))
+# 推理回执等待上限：超过仍未拿到节点受理/结果 -> 待核（不得重发）
+INFER_ACK_TIMEOUT = float(os.environ.get("INFER_ACK_TIMEOUT", "5.0"))
+# 待核请求回取结果的重试窗口；超时后才允许判定节点从未受理并重发一次
+INFER_RETRY_WINDOW = float(os.environ.get("INFER_RETRY_WINDOW", "20.0"))
+# 单次推理请求在节点侧的执行耗时（模拟）
+INFER_DELAY = float(os.environ.get("INFER_DELAY", "0.8"))
 
 NODES: list[NodeConfig] = _nodes_from_env()
 NODE_MAP: dict[str, NodeConfig] = {n.node_id: n for n in NODES}
